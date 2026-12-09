@@ -8,8 +8,9 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "typer (>=0.15.2,<0.16.0)",
-    "bleak (>=0.22.3,<0.23.0)"
+    "typer (>=0.15.2,<0.28.0)",
+    "bleak (>=0.22.3,<4.0.0)",
+    "rich (>=13.0.0,<16.0.0)"
 ]
 
 [tool.poetry.scripts]
