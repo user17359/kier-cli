@@ -13,11 +13,13 @@ import json
 import os
 import pickle
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("KIER_CLI_CONFIG_DIR", Path.home() / ".kier-cli"))
 SENSORS_FILE = CONFIG_DIR / "sensors.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+SCHEME_FILE = CONFIG_DIR / "scheme.json"
 LEGACY_PICKLE = Path("pickledList")
 
 # Concurrent-stream limit: 4 is the comfortable default for one BLE adapter at
@@ -214,3 +216,52 @@ def sensor_rate(sensor: dict) -> str:
 def sensor_position(sensor: dict) -> str:
     """Body position label of a sensor entry, falling back to its name."""
     return str(sensor.get("position") or sensor["name"])
+
+
+# --- study scheme -----------------------------------------------------------
+# A scheme defines the number-key labels (0-9, key 0 is always present) and
+# the questions asked before each study run. Every mutation bumps ``version``
+# so recordings can reference the exact scheme revision they used.
+DEFAULT_SCHEME = {
+    "name": "default",
+    "version": 1,
+    "labels": {"0": "baseline"},
+    "questions": [],
+}
+
+
+def load_scheme() -> dict:
+    """Load the study scheme, falling back to defaults for missing/invalid parts."""
+    scheme = {
+        "name": DEFAULT_SCHEME["name"],
+        "version": DEFAULT_SCHEME["version"],
+        "labels": dict(DEFAULT_SCHEME["labels"]),
+        "questions": list(DEFAULT_SCHEME["questions"]),
+    }
+    if SCHEME_FILE.exists():
+        try:
+            data = json.loads(SCHEME_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if isinstance(data.get("name"), str):
+                    scheme["name"] = data["name"]
+                if isinstance(data.get("version"), int):
+                    scheme["version"] = data["version"]
+                if isinstance(data.get("labels"), dict):
+                    scheme["labels"] = {str(k): str(v) for k, v in data["labels"].items()}
+                if isinstance(data.get("questions"), list):
+                    scheme["questions"] = [str(q) for q in data["questions"]]
+        except (json.JSONDecodeError, OSError):
+            pass
+    scheme["labels"].setdefault("0", "baseline")  # key 0 is always present
+    return scheme
+
+
+def save_scheme(scheme: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    SCHEME_FILE.write_text(json.dumps(scheme, indent=2), encoding="utf-8")
+
+
+def bump_scheme(scheme: dict) -> None:
+    """Increment the scheme version and timestamp it (called on every change)."""
+    scheme["version"] = int(scheme.get("version", 1)) + 1
+    scheme["updated_at"] = datetime.now(timezone.utc).isoformat()

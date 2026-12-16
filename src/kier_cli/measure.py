@@ -589,13 +589,17 @@ async def orchestrate_interactive(
     backend: BleBackend | None = None,
     duration: float | None = None,
     key_queue: asyncio.Queue | None = None,
+    labels: dict[str, str] | None = None,
 ) -> list[tuple[int, str]]:
     """Connect all sensors, then toggle recording with key presses.
 
     SPACE toggles recording on/off for every sensor at once (notifications are
     stopped/started while the BLE link stays up, so sensors do not sleep and
     the sensor clock — hence the CSV timestamps — keeps running). Q quits and
-    saves. Returns the list of (timestamp_ms, event) markers.
+    saves. If ``labels`` is given, pressing a number key that has a label
+    switches the current label (key "0" is the always-present default) and
+    logs a ``label:<key>:<name>`` marker. Returns the (timestamp_ms, event)
+    markers.
 
     If ``key_queue`` is given, keys are read from it instead of stdin (used by
     study mode, which owns the listener).
@@ -603,7 +607,7 @@ async def orchestrate_interactive(
     backend = backend or BleBackend()
     stop_event = asyncio.Event()
     events: list[tuple[int, str]] = []
-    state = {"recording": False}
+    state = {"recording": False, "label": labels.get("0") if labels else None}
     start = time.monotonic()
 
     await _connect_all(sessions, console, backend, stop_event)
@@ -616,7 +620,13 @@ async def orchestrate_interactive(
         rec = state["recording"]
         elapsed = time.monotonic() - start
         mark = "[red bold]RECORDING[/red bold]" if rec else "[yellow bold]PAUSED[/yellow bold]"
-        return f"{mark}  {elapsed:.0f}s elapsed\n[dim]SPACE = start/stop recording · Q = save & quit[/dim]"
+        label_txt = f" · label [bold magenta]{state['label']}[/bold magenta]" if state.get("label") else ""
+        if labels:
+            key_map = " · ".join(f"{k}={v}" for k, v in sorted(labels.items(), key=lambda kv: int(kv[0])))
+            hint = f"SPACE = start/stop · {key_map} · Q = save & quit"
+        else:
+            hint = "SPACE = start/stop recording · Q = save & quit"
+        return f"{mark}  {elapsed:.0f}s elapsed{label_txt}\n[dim]{hint}[/dim]"
 
     dash = asyncio.create_task(_dashboard(sessions, duration, start, console, stop_event=stop_event, header=header))
     own_listener = key_queue is None
@@ -654,6 +664,10 @@ async def orchestrate_interactive(
             if ch in ("q", "Q", "\x03"):
                 events.append((_now_ms(), "quit"))
                 break
+            if labels and ch in labels:
+                state["label"] = labels[ch]
+                events.append((_now_ms(), f"label:{ch}:{labels[ch]}"))
+                continue
             if ch in (" ", "\r", "\n"):
                 await set_recording(not state["recording"])
     finally:
@@ -683,6 +697,7 @@ async def orchestrate_study(
     wait: float = 0.0,
     duration: float | None = None,
     interactive: bool = False,
+    labels: dict[str, str] | None = None,
 ) -> list[tuple[int, str]]:
     """Hold-then-measure in one process: wait for sensors to connect (ENTER
     starts early with whoever is on), then run the measurement without
@@ -699,7 +714,7 @@ async def orchestrate_study(
                 s.skip_connect = True
         if interactive:
             return await orchestrate_interactive(
-                sessions, units, console, backend, duration, key_queue=key_queue
+                sessions, units, console, backend, duration, key_queue=key_queue, labels=labels
             )
         await orchestrate(sessions, units, duration, console, backend)
         return []
@@ -752,6 +767,47 @@ def save_events(events: list[tuple[int, str]], outdir: Path) -> Path:
     return path
 
 
+def label_segments(events: list[tuple[int, str]], labels: dict[str, str]) -> list[tuple[str, int, int]]:
+    """Turn recording/label events into ``(label, start_ms, end_ms)`` segments.
+
+    Every recording starts in the label bound to key "0" (always present), so
+    the data always carries a label. Timestamps are the same absolute ms axis
+    as the sample CSVs, so segments align with the data streams.
+    """
+    default_label = labels.get("0", "baseline")
+    segs: list[tuple[str, int, int]] = []
+    cur: tuple[str, int] | None = None
+    recording = False
+    for t, e in sorted(events):
+        if e == "recording_on":
+            recording = True
+            if cur is None:
+                cur = (default_label, t)
+        elif e in ("recording_off", "quit", "duration_elapsed", "interrupted"):
+            if recording and cur is not None:
+                segs.append((cur[0], cur[1], t))
+                cur = None
+            recording = False
+        elif e.startswith("label:") and recording and cur is not None:
+            name = e.split(":", 2)[2] if e.count(":") >= 2 else e.split(":", 1)[1]
+            if name != cur[0]:
+                segs.append((cur[0], cur[1], t))
+                cur = (name, t)
+    return segs
+
+
+def save_labels(segments: list[tuple[str, int, int]], outdir: Path) -> Path:
+    """Write label segments as CSV on the same ms timeline as the sample CSVs."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    path = outdir / "labels.csv"
+    with open(path, mode="w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["label", "start_ms", "end_ms"])
+        for label, start_ms, end_ms in segments:
+            writer.writerow([label, start_ms, end_ms])
+    return path
+
+
 def run_measurement(
     sensor_dicts: list[dict],
     units: list[dict],
@@ -785,6 +841,7 @@ def run_interactive_measurement(
     console: Console,
     duration: float | None = None,
     backend: BleBackend | None = None,
+    labels: dict[str, str] | None = None,
 ) -> tuple[list[SensorSession], list[Path], Path | None]:
     """Synchronous entry point for key-toggled recording; saves CSVs + events."""
     sessions = [
@@ -792,13 +849,15 @@ def run_interactive_measurement(
     ]
     events: list[tuple[int, str]] = []
     try:
-        events = asyncio.run(orchestrate_interactive(sessions, units, console, backend, duration))
+        events = asyncio.run(orchestrate_interactive(sessions, units, console, backend, duration, labels=labels))
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted — saving...[/yellow]")
         events.append((_now_ms(), "interrupted"))
 
     saved = [p for s in sessions if (p := save_session_csv(s, outdir)) is not None]
     events_path = save_events(events, outdir) if events else None
+    if labels and events:
+        save_labels(label_segments(events, labels), outdir)
     return sessions, saved, events_path
 
 
@@ -829,6 +888,7 @@ def run_study(
     duration: float | None = None,
     interactive: bool = False,
     backend: BleBackend | None = None,
+    labels: dict[str, str] | None = None,
 ) -> tuple[list[SensorSession], list[Path], Path | None]:
     """Synchronous entry point for study mode: wait for sensors, then measure
     in the same process. Saves CSVs (+ events.csv when interactive)."""
@@ -838,7 +898,7 @@ def run_study(
     events: list[tuple[int, str]] = []
     try:
         events = asyncio.run(
-            orchestrate_study(sessions, units, console, backend, wait, duration, interactive)
+            orchestrate_study(sessions, units, console, backend, wait, duration, interactive, labels)
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted — saving...[/yellow]")
@@ -846,6 +906,8 @@ def run_study(
 
     saved = [p for s in sessions if (p := save_session_csv(s, outdir)) is not None]
     events_path = save_events(events, outdir) if events else None
+    if labels and events:
+        save_labels(label_segments(events, labels), outdir)
     return sessions, saved, events_path
 
 

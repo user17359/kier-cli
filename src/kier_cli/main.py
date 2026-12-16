@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,12 +49,16 @@ from kier_cli.registry import (
     max_sensors_info,
     normalize_mac,
     outdir_info,
+    bump_scheme,
+    load_scheme,
     parse_imu_channels,
     parse_units,
     resolve_max_sensors,
     resolve_outdir,
     save_config,
+    save_scheme,
     save_sensors,
+    SCHEME_FILE,
     sensor_position,
     sensor_rate,
     sensor_units,
@@ -72,6 +77,13 @@ app = typer.Typer(
 console = Console()
 
 RATE_CHOICES = ", ".join(sorted(probing_to_diff, key=int))
+
+# Unambiguous alphabet (no 0/O, 1/I/L) for random participant IDs.
+ID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def new_participant_id() -> str:
+    return "P-" + "".join(secrets.choice(ID_ALPHABET) for _ in range(8))
 
 try:
     _HELP_MAX_SENSORS = resolve_max_sensors(None)
@@ -132,6 +144,16 @@ def _resolve_sensor_units(
         s["units"] = build_units(units, rate, channels)
 
 
+def _require_mac(selected: list[dict]) -> None:
+    """Fail early if a selected sensor has no MAC assigned yet."""
+    missing = [s["name"] for s in selected if not s.get("mac")]
+    if missing:
+        _error(
+            f"sensor(s) {', '.join(missing)} have no MAC address — assign one with "
+            f"[bold]kier-cli sensors remap <name> <mac>[/bold] (or [bold]kier-cli scan[/bold] / [bold]add[/bold])"
+        )
+
+
 def _select_sensors(names: Optional[list[str]], max_sensors_opt: Optional[int]) -> list[dict]:
     """Resolve which registered sensors to use, enforcing the concurrency limit."""
     try:
@@ -159,6 +181,7 @@ def _select_sensors(names: Optional[list[str]], max_sensors_opt: Optional[int]) 
 
     if not selected:
         _error("no sensors selected")
+    _require_mac(selected)
     if len(selected) > limit:
         _error(
             f"cannot use {len(selected)} sensors at once — the limit is {limit}. "
@@ -239,6 +262,8 @@ def _finalize_metadata(out: Path, meta: dict, sessions, events_path=None) -> Pat
             entry["file"] = csv_path.name
     if events_path is not None:
         meta["events_file"] = events_path.name
+    if (out / "labels.csv").exists():
+        meta["labels_file"] = "labels.csv"
     meta["finished_at"] = datetime.now(timezone.utc).isoformat()
     return _save_metadata(out, meta)
 
@@ -399,6 +424,249 @@ def config_set(key: str, value: str):
         _error(f"unknown setting '{key}' — available settings: max-sensors, outdir")
 
 
+scheme_app = typer.Typer(
+    help="Define the study scheme: number-key labels (0-9) and pre-study questions. "
+    "Every change bumps the scheme version; recordings reference it in metadata.json.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+app.add_typer(scheme_app, name="scheme")
+
+
+def _scheme_key(key: str) -> str:
+    if not (len(key) == 1 and key.isdigit()):
+        _error(f"key must be a single digit 0-9 (got '{key}')")
+    return key
+
+
+@scheme_app.command("show")
+def scheme_show():
+    """Show the current study scheme: name, version, key labels, questions."""
+    scheme = load_scheme()
+    table = Table(show_header=True, header_style="bold cyan")
+    table.add_column("Key", justify="right")
+    table.add_column("Label")
+    for k, v in sorted(scheme["labels"].items(), key=lambda kv: int(kv[0])):
+        table.add_row(k, v)
+    console.print(table)
+    if scheme["questions"]:
+        console.print("[bold]Questions asked before each study run:[/bold]")
+        for i, q in enumerate(scheme["questions"], start=1):
+            console.print(f"  {i}. {q}")
+    else:
+        console.print("[dim]No questions defined (kier-cli scheme ask '...').[/dim]")
+    console.print(f"[dim]scheme '{scheme['name']}' v{scheme['version']} — stored in {SCHEME_FILE}[/dim]")
+
+
+@scheme_app.command("new")
+def scheme_new(name: str):
+    """Start a fresh scheme (version 1) with the default label 0=baseline."""
+    scheme = {"name": name, "version": 1, "labels": {"0": "baseline"}, "questions": []}
+    save_scheme(scheme)
+    console.print(f"[green]New scheme[/green] '{name}' v1 (label 0=baseline) — saved to {SCHEME_FILE}")
+
+
+@scheme_app.command("label")
+def scheme_label(key: str, label: list[str] = typer.Argument(..., help="Label text, e.g. 'walking'.")):
+    """Bind a label to a number key (0-9): `kier-cli scheme label 1 walking`. Bumps the version."""
+    key = _scheme_key(key)
+    scheme = load_scheme()
+    scheme["labels"][key] = " ".join(label)
+    bump_scheme(scheme)
+    save_scheme(scheme)
+    console.print(f"[green]Set[/green] key {key} = '{scheme['labels'][key]}' — scheme '{scheme['name']}' now v{scheme['version']}")
+
+
+@scheme_app.command("unlabel")
+def scheme_unlabel(key: str):
+    """Remove a label binding (key 0 cannot be removed — it is always present). Bumps the version."""
+    key = _scheme_key(key)
+    if key == "0":
+        _error("label 0 is always present — rebind it instead: kier-cli scheme label 0 rest")
+    scheme = load_scheme()
+    if key not in scheme["labels"]:
+        _error(f"no label bound to key {key}")
+    removed = scheme["labels"].pop(key)
+    bump_scheme(scheme)
+    save_scheme(scheme)
+    console.print(f"[green]Removed[/green] key {key} ('{removed}') — scheme '{scheme['name']}' now v{scheme['version']}")
+
+
+@scheme_app.command("ask")
+def scheme_ask(question: list[str] = typer.Argument(..., help="Question text asked before each study run.")):
+    """Add a pre-study question: `kier-cli scheme ask 'Which setting was used?'`. Bumps the version."""
+    scheme = load_scheme()
+    q = " ".join(question)
+    scheme["questions"].append(q)
+    bump_scheme(scheme)
+    save_scheme(scheme)
+    console.print(f"[green]Added question[/green] #{len(scheme['questions'])}: '{q}' — scheme '{scheme['name']}' now v{scheme['version']}")
+
+
+@scheme_app.command("unask")
+def scheme_unask(index: int = typer.Argument(..., help="Question number (1-based, as shown by `scheme show`).")):
+    """Remove a pre-study question by number. Bumps the version."""
+    scheme = load_scheme()
+    if not 1 <= index <= len(scheme["questions"]):
+        _error(f"question number must be between 1 and {len(scheme['questions'])}")
+    removed = scheme["questions"].pop(index - 1)
+    bump_scheme(scheme)
+    save_scheme(scheme)
+    console.print(f"[green]Removed[/green] question {index} ('{removed}') — scheme '{scheme['name']}' now v{scheme['version']}")
+
+
+@scheme_app.command("save")
+def scheme_save(path: Path):
+    """Export the current scheme to a JSON file (share/version it outside the CLI)."""
+    scheme = load_scheme()
+    path.write_text(json.dumps(scheme, indent=2), encoding="utf-8")
+    console.print(f"[green]Saved[/green] scheme '{scheme['name']}' v{scheme['version']} to {path}")
+
+
+@scheme_app.command("load")
+def scheme_load(path: Path):
+    """Load a scheme from a JSON file (use different schemes for different studies)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        _error(f"cannot load scheme file {path}: {e}")
+    if not isinstance(data, dict):
+        _error(f"scheme file {path} must contain a JSON object")
+    scheme = {
+        "name": str(data.get("name", path.stem)),
+        "version": int(data.get("version", 1)),
+        "labels": {str(k): str(v) for k, v in dict(data.get("labels") or {"0": "baseline"}).items()},
+        "questions": [str(q) for q in (data.get("questions") or [])],
+    }
+    scheme["labels"].setdefault("0", "baseline")
+    for k in scheme["labels"]:
+        _scheme_key(k)
+    save_scheme(scheme)
+    console.print(f"[green]Loaded[/green] scheme '{scheme['name']}' v{scheme['version']} from {path} ({len(scheme['labels'])} labels, {len(scheme['questions'])} questions)")
+
+
+sensors_app = typer.Typer(
+    help="Share sensor setups between machines: export/import the registry as "
+    "portable roles (name/position/units/rate) and remap MACs to local hardware.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+app.add_typer(sensors_app, name="sensors")
+
+
+@sensors_app.command("save")
+def sensors_save(
+    path: Path,
+    with_mac: bool = typer.Option(False, "--with-mac", help="Include MAC addresses (hardware-specific). Default exports portable roles only."),
+):
+    """Export the registered sensors to a JSON file.
+
+    Without --with-mac the file contains only roles (name, position, units,
+    rate) — share it with a colleague, who then loads it and assigns her own
+    MACs with `kier-cli sensors remap`.
+    """
+    sensors = load_sensors()
+    if not sensors:
+        _error("no sensors registered yet — nothing to export")
+    data = []
+    for d in sensors:
+        entry = {
+            "name": d["name"],
+            "position": sensor_position(d),
+            "units": sensor_units(d),
+            "rate": sensor_rate(d),
+        }
+        if with_mac:
+            entry["mac"] = d.get("mac", "")
+        data.append(entry)
+    path.write_text(json.dumps({"sensors": data}, indent=2), encoding="utf-8")
+    mac_note = "with MACs" if with_mac else "without MACs (portable)"
+    console.print(f"[green]Saved[/green] {len(data)} sensor(s) {mac_note} to {path}")
+
+
+@sensors_app.command("load")
+def sensors_load(path: Path):
+    """Import sensors from a JSON file (from `kier-cli sensors save`).
+
+    Merges by name: existing sensors keep their local MAC and get the file's
+    position/units/rate; new sensors are created with an empty MAC — assign
+    them with `kier-cli sensors remap <name> <mac>`.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        _error(f"cannot load sensor file {path}: {e}")
+    entries = data.get("sensors") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        _error(f"sensor file {path} must contain a list under 'sensors'")
+    sensors = load_sensors()
+    added, updated, skipped = [], [], []
+    for e in entries:
+        if not isinstance(e, dict) or "name" not in e:
+            skipped.append(str(e))
+            continue
+        name = str(e["name"])
+        fields = {}
+        if "position" in e:
+            fields["position"] = str(e["position"])
+        if "units" in e:
+            try:
+                fields["units"] = parse_units(e["units"])
+            except ValueError as err:
+                _error(f"sensor '{name}' in {path}: {err}")
+        if "rate" in e:
+            rate = str(e["rate"])
+            if rate not in probing_to_diff:
+                _error(f"sensor '{name}' in {path}: unknown rate '{rate}' — choose one of: {RATE_CHOICES}")
+            fields["rate"] = rate
+        mac = str(e.get("mac") or "")
+        if mac:
+            try:
+                mac = normalize_mac(mac)
+            except ValueError as err:
+                _error(f"sensor '{name}' in {path}: {err}")
+        existing = find_sensor(sensors, name)
+        if existing is not None:
+            existing.update(fields)  # roles only — a local MAC assignment is never overwritten
+            updated.append(name)
+        else:
+            entry = {"name": name, "mac": "", **fields}
+            if mac and not any(d.get("mac") == mac for d in sensors):
+                entry["mac"] = mac
+            sensors.append(entry)
+            added.append(name)
+    save_sensors(sensors)
+    console.print(f"[green]Loaded[/green] {len(added) + len(updated)} sensor(s) from {path}"
+                  + (f" — added: {', '.join(added)}" if added else "")
+                  + (f" — updated: {', '.join(updated)}" if updated else ""))
+    unassigned = [d["name"] for d in sensors if not d.get("mac")]
+    if unassigned:
+        console.print(f"[yellow]No MAC yet:[/yellow] {', '.join(unassigned)} — assign with [bold]kier-cli sensors remap <name> <mac>[/bold]")
+
+
+@sensors_app.command("remap")
+def sensors_remap(name: str, mac: str):
+    """Point a registered sensor name at a (different) MAC address.
+
+    Keeps the name, position, units and rate — use when hardware is replaced
+    or when a colleague loads your exported setup on her machine.
+    """
+    try:
+        mac = normalize_mac(mac)
+    except ValueError as e:
+        _error(str(e))
+    sensors = load_sensors()
+    sensor = find_sensor(sensors, name)
+    if sensor is None:
+        _error(f"no sensor named '{name}' — registered: {', '.join(d['name'] for d in sensors)}")
+    conflict = next((d for d in sensors if d.get("mac") == mac and d["name"] != name), None)
+    if conflict is not None:
+        _error(f"MAC {mac} is already registered as '{conflict['name']}'")
+    sensor["mac"] = mac
+    save_sensors(sensors)
+    console.print(f"[green]Remapped[/green] [bold blue]{name}[/bold blue] → {mac}")
+
+
 @app.command()
 def scan(
     timeout: float = typer.Option(6.0, "--timeout", "-t", help="BLE scan duration in seconds."),
@@ -495,7 +763,8 @@ def list_sensors():
     table.add_column("Position")
     table.add_column("MAC")
     for i, d in enumerate(sensors, start=1):
-        table.add_row(str(i), d["name"], sensor_position(d), d["mac"])
+        mac = d["mac"] if d.get("mac") else "[yellow](no MAC — sensors remap)[/yellow]"
+        table.add_row(str(i), d["name"], sensor_position(d), mac)
     console.print(table)
 
 
@@ -598,6 +867,7 @@ def measure(
     sensor = find_sensor(sensors, name)
     if sensor is None:
         _error(f"no sensor named '{name}' — see [bold]kier-cli list[/bold]")
+    _require_mac([sensor])
     duration = _resolve_duration(duration, interactive)
     _resolve_sensor_units([sensor], units, rate, imu_channels)
     _run_measurement([sensor], sensor["units"], duration, resolve_outdir(outdir), preconnect=preconnect, interactive=interactive, run_mode="measure", session=session)
@@ -729,6 +999,8 @@ def study(
     rate: Optional[str] = typer.Option(None, "--rate", "-r", help=f"Sampling rate in Hz for ALL selected sensors, one of: {RATE_CHOICES} (default: each sensor's configured rate, initially 250)."),
     outdir: Optional[Path] = typer.Option(None, "--outdir", "-o", help=f"Output directory (overrides configured outdir, default '{DEFAULT_OUTDIR}')."),
     session: Optional[str] = typer.Option(None, "--session", "-s", help="Session label stored in the recording's metadata.json (default: the recording folder name)."),
+    participant: Optional[str] = typer.Option(None, "--participant", "-p", help="Participant ID stored in metadata.json (default: randomly generated, e.g. P-3KQ9XW2M)."),
+    scheme_file: Optional[Path] = typer.Option(None, "--scheme-file", help="JSON study scheme (labels + questions) for this run; default: the stored scheme (kier-cli scheme ...)."),
 ):
     """Hold sensors connected, then measure without disconnecting (so they never sleep).
 
@@ -736,7 +1008,11 @@ def study(
     automatically), then press ENTER to start the measurement in the same
     process. With --duration N the recording runs a fixed N-second window;
     without it (or with --interactive) recording is toggled with SPACE and
-    Q saves & quits. A sensor still off at ENTER simply contributes no data.
+    Q saves & quits. Number keys 0-9 switch labels from the study scheme
+    (key 0 is always present); segments land in labels.csv on the same ms
+    timeline as the data. A sensor still off at ENTER simply contributes no
+    data. Scheme questions are asked before recording and notes after it;
+    both plus the scheme name/version are stored in metadata.json.
     """
     if duration is None and not interactive:
         interactive = True
@@ -746,6 +1022,32 @@ def study(
     selected = _select_sensors(names, max_sensors)
     _resolve_sensor_units(selected, units, rate, imu_channels)
 
+    if scheme_file is not None:
+        try:
+            data = json.loads(Path(scheme_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            _error(f"cannot load scheme file {scheme_file}: {e}")
+        if not isinstance(data, dict):
+            _error(f"scheme file {scheme_file} must contain a JSON object")
+        scheme = {
+            "name": str(data.get("name", Path(scheme_file).stem)),
+            "version": int(data.get("version", 1)),
+            "labels": {str(k): str(v) for k, v in dict(data.get("labels") or {"0": "baseline"}).items()},
+            "questions": [str(q) for q in (data.get("questions") or [])],
+        }
+        scheme["labels"].setdefault("0", "baseline")
+    else:
+        scheme = load_scheme()
+    if participant is None:
+        participant = new_participant_id()
+    labels = dict(scheme["labels"])
+    answers: dict[str, str] = {}
+    tty = sys.stdin.isatty() and console.is_interactive
+    if scheme["questions"] and tty:
+        console.print("[bold]Study questions[/bold] [dim](answers are stored in metadata.json)[/dim]")
+        for q in scheme["questions"]:
+            answers[q] = Prompt.ask(f"[cyan]{q}[/cyan]", default="")
+
     plan = ", ".join(f"[bold blue]{s['name']}[/bold blue] ({s['mac']})" for s in selected)
     mode = (
         f"ENTER starts, then SPACE toggles recording / Q quits"
@@ -754,6 +1056,7 @@ def study(
     )
     if wait > 0:
         mode += f" · wait up to {wait:g} s for sensors"
+    console.print(f"[bold]Participant:[/bold] {participant} [dim](stored in metadata.json)[/dim]")
     console.print(
         Panel.fit(
             f"{plan}\n[dim]{mode}[/dim]",
@@ -775,6 +1078,14 @@ def study(
             "max_sensors": resolve_max_sensors(max_sensors),
         },
     )
+    meta["participant_id"] = participant
+    meta["study_scheme"] = {
+        "name": scheme["name"],
+        "version": scheme["version"],
+        "labels": labels,
+        "questions": scheme["questions"],
+        "answers": answers,
+    }
     _save_metadata(out, meta)
     sessions, saved, events_path = run_study(
         selected,
@@ -784,7 +1095,13 @@ def study(
         wait=wait,
         duration=duration,
         interactive=interactive,
+        labels=labels,
     )
+    if tty:
+        notes = Prompt.ask("[cyan]Notes for this recording (optional)[/cyan]", default="")
+        if notes.strip():
+            meta["notes"] = notes.strip()
+            (out / "notes.txt").write_text(notes.strip() + "\n", encoding="utf-8")
     _finalize_metadata(out, meta, sessions, events_path)
     _print_summary(sessions, saved, out, events_path)
 
