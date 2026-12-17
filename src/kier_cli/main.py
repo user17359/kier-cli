@@ -34,7 +34,7 @@ from kier_cli.measure import (
     sanitize_filename,
 )
 from kier_cli.movesense_bt.connection import BLE_PROTOCOL
-from kier_cli.movesense_bt.translations import probing_to_diff
+from kier_cli.movesense_bt.translations import UNIT_RATES, probing_to_diff
 from kier_cli.registry import (
     CONFIG_DIR,
     CONFIG_FILE,
@@ -121,6 +121,20 @@ def _register(name: str, mac: str) -> None:
     console.print(f"[green]Registered[/green] [bold blue]{name}[/bold blue] at {mac}")
 
 
+def _check_unit_rates(units: list[str], rate: str, label: str) -> None:
+    """Reject a rate that is invalid for a single-unit sensor (firmware would
+    clamp it silently). For mixed units the rate is resolved per unit at run
+    time with a warning (see build_units)."""
+    if len(units) == 1:
+        allowed = UNIT_RATES.get(units[0])
+        if allowed and rate not in allowed:
+            _error(
+                f"rate {rate} Hz is not valid for '{units[0]}' on {label} — "
+                f"{units[0]} accepts only {', '.join(allowed)} Hz "
+                "(firmware characteristics 0x2BE3/0x2BE4)"
+            )
+
+
 def _resolve_sensor_units(
     selected: list[dict], units_opt: Optional[str], rate_opt: Optional[str], imu_channels_opt: str
 ) -> None:
@@ -141,7 +155,15 @@ def _resolve_sensor_units(
                 f"unknown rate '{rate}' for sensor '{s['name']}' — choose one of: {RATE_CHOICES}"
             )
         units = global_units if global_units is not None else sensor_units(s)
+        _check_unit_rates(units, rate, f"sensor '{s['name']}'")
         s["units"] = build_units(units, rate, channels)
+        for u in s["units"]:
+            if u.get("requested_probing"):
+                console.print(
+                    f"[yellow]Warning:[/yellow] rate {u['requested_probing']} Hz is not valid for "
+                    f"'{u['name']}' on '{s['name']}' — using {u['probing']} Hz "
+                    f"({u['name']} accepts {', '.join(UNIT_RATES.get(u['name'], []))} Hz)"
+                )
 
 
 def _require_mac(selected: list[dict]) -> None:
@@ -819,6 +841,9 @@ def modalities(
             _error(f"unknown rate '{rate}' — choose one of: {RATE_CHOICES}")
         sensor["rate"] = rate
         changed.append(f"rate = {rate} Hz")
+    if changed:
+        # validate the resulting combination (e.g. ecg@500 -> imu must be rejected)
+        _check_unit_rates(sensor_units(sensor), sensor_rate(sensor), f"sensor '{name}'")
     save_sensors(sensors)
     console.print(f"[green]Set[/green] [bold blue]{name}[/bold blue]: {'; '.join(changed)}")
 

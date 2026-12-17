@@ -108,10 +108,20 @@ class BleBackend:
 
 
 def build_units(units: list[str], rate: str, imu_channels: list[str] | None = None) -> list[dict]:
-    """Translate a unit list into the subscription spec (rate applies to ecg/imu)."""
+    """Translate a unit list into the subscription spec.
+
+    The rate is resolved per unit (ECG and IMU have disjoint allowed sets on
+    the firmware); when clamped, the requested value is kept as
+    ``requested_probing`` so the caller can warn and metadata can record it.
+    """
+    from kier_cli.movesense_bt.translations import resolve_unit_rate
+
     spec = []
     for u in units:
-        d = {"name": u, "probing": rate}
+        probing, clamped = resolve_unit_rate(u, rate)
+        d = {"name": u, "probing": probing}
+        if clamped:
+            d["requested_probing"] = rate
         if u == "imu" and imu_channels:
             d["channels"] = list(imu_channels)
         spec.append(d)

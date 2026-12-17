@@ -148,9 +148,21 @@ environment (`KIER_CLI_MAX_SENSORS`, `KIER_CLI_OUTDIR`) > config file > default.
 ## Modalities and rates
 
 Units: `ecg`, `imu` (accelerometer + gyroscope + magnetometer, one BLE
-characteristic), `hr`. Rates: 26, 52, 100, 104, 125, 208, 250, 500 Hz.
-Defaults for new sensors: `ecg` at 250 Hz. Per-sensor configuration via
-`kier-cli modalities`; per-run overrides on the measurement commands:
+characteristic), `hr`. Allowed rates are per unit (firmware characteristics
+0x2BE3/0x2BE4, see the firmware README):
+
+| Unit | Allowed rates (Hz) |
+|---|---|
+| `ecg` | 100, 125, 250, 500 |
+| `imu` | 26, 52, 104, 208 |
+| `hr` | n/a (no probing characteristic) |
+
+A rate invalid for a single-unit sensor is rejected with an error. For mixed
+units (`ecg,imu`) the rate is resolved per unit to the nearest allowed value
+with a warning, and the requested value is kept in `metadata.json` as
+`requested_probing`. Defaults for new sensors: `ecg` at 250 Hz.
+Per-sensor configuration via `kier-cli modalities`; per-run overrides on the
+measurement commands:
 
 ```sh
 kier-cli measure-all 60 --units ecg,imu,hr --rate 500 --imu-channels acc,gyro
